@@ -281,6 +281,16 @@
     return value.w > 0 && value.h > 0 ? { w: value.w, h: value.h } : null;
   }
 
+  /** Longest TV model name kept (Cast modelName, e.g. "Chromecast HD", "BRAVIA 4K VH2"). */
+  var TV_MODEL_MAX_LENGTH = 60;
+
+  /** The TV's model as the phone's Cast SDK names it: printable text only, or null. */
+  function readTvModel(value) {
+    if (typeof value !== "string") return null;
+    var model = value.replace(/[^\x20-\x7E\u00A0-\u024F]/g, "").trim().slice(0, TV_MODEL_MAX_LENGTH);
+    return model || null;
+  }
+
   /** { minX, minY, maxX, maxY } (everything there is to look at), or null when missing or inside out. */
   function readBounds(value) {
     if (!value || typeof value !== "object") return null;
@@ -369,11 +379,15 @@
       case "SEEK":
         if (!isFiniteNumber(data.timeMs) || data.timeMs < 0 || data.timeMs > MAX_SECONDS * 1000) return null;
         return { type: "SEEK", timeMs: data.timeMs, pause: data.pause === true };
+      case "GET_STATUS": {
+        // 2.11.0: the phone names the TV's model (Cast SDK modelName, never the TV's own name) for diagnostics.
+        var tvModel = readTvModel(data.tvModel);
+        return tvModel ? { type: "GET_STATUS", tvModel: tvModel } : { type: "GET_STATUS" };
+      }
       case "NEXT":
       case "PREVIOUS":
       case "PAUSE":
       case "RESUME":
-      case "GET_STATUS":
         return { type: data.type };
       default:
         return null;
@@ -395,6 +409,8 @@
     isAllowedImageUrl: isAllowedImageUrl,
     readArtwork: readArtwork,
     readWallPiece: readWallPiece,
+    readTvModel: readTvModel,
+    TV_MODEL_MAX_LENGTH: TV_MODEL_MAX_LENGTH,
     parseMessage: parseMessage,
   };
 

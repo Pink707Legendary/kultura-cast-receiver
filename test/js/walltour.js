@@ -1271,6 +1271,40 @@
     return { pieceIndexes: picked, estimatedBytes: spent, wanted: order.length };
   }
 
+  // ─── Watchdog and memory estimates (diagnostics, 2.11.0) ───
+
+  /**
+   * The wall tour's watchdog (receiver.js, every 10 s; the slideshow's is playlist.js detectEngineStall). Compares two
+   * readings of the stop clock, `previous` and `s`: { started, isPaused, frozen (wallview: paused, not waiting at an
+   * arrival), visibility, stopKey (changes with every stop start), timeMs, durationMs }. Returns
+   * "wall-stop-overrun" (the stop's clock ended and the tour did not move on, twice in a row), "wall-clock-frozen"
+   * (same stop, clock unchanged while it should run) or null. Hidden pages are never stalls (browsers freeze them).
+   * Both readings must describe running, visible playback: right after a resume the clock may not have moved yet.
+   */
+  function runningReading(r) {
+    return r.started && !r.isPaused && !r.frozen && r.visibility === "visible";
+  }
+
+  function detectWallStall(previous, s) {
+    if (!previous || !runningReading(previous) || !runningReading(s)) return null;
+    if (previous.stopKey !== s.stopKey || s.timeMs == null || previous.timeMs == null || s.durationMs == null) return null;
+    var end = s.durationMs - 1;
+    if (s.timeMs >= end && previous.timeMs >= end) return "wall-stop-overrun";
+    if (s.timeMs < end && Math.abs(s.timeMs - previous.timeMs) < 1) return "wall-clock-frozen";
+    return null;
+  }
+
+  /**
+   * Decoded size (RGBA bytes) of a painting's own layer rastered at camera `zoom` (CSS px per wall point) on a screen
+   * of `dpr` device px per CSS px: frame included. Nominal: browsers tile large layers and raster only what is near
+   * the screen, so this is the ceiling, not the measured use. Doubles per step of sharpness (a 4K TV at dpr 2 = 4x).
+   */
+  function layerRasterBytes(piece, zoom, dpr) {
+    var w = piece.w * zoom * dpr;
+    var h = piece.h * zoom * dpr;
+    return Math.round(w * h * 4);
+  }
+
   var api = {
     STOP_SHARE_MIN: STOP_SHARE_MIN,
     STOP_SHARE_MAX: STOP_SHARE_MAX,
@@ -1351,6 +1385,8 @@
     spotlightKeyframes: spotlightKeyframes,
     wallImageBytes: wallImageBytes,
     wallImagePlan: wallImagePlan,
+    detectWallStall: detectWallStall,
+    layerRasterBytes: layerRasterBytes,
   };
 
   if (typeof module !== "undefined" && module.exports) {
