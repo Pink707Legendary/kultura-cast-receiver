@@ -111,6 +111,14 @@
    * this size needs (never closer than the wall's width), and the loop ends by pulling back on the last rows.
    */
   var OPENING_MIN_PAINTING_PX = 72;
+  /**
+   * The opening also needs the paintings' column to fill at least this share of the screen's width. A wall of very
+   * large paintings, one per row (a tester's 8 works at 2-3 m on a Hallway wall, 2026-11-08), passed the size test while
+   * the whole wall was a thin column of stamps in the middle of the TV; it now opens on its top rows instead.
+   */
+  var OPENING_MIN_WIDTH_SHARE = 0.2;
+  /** The width rule never brings the opening closer than this share of the closest-in painting stop: it stays an overview. */
+  var OPENING_MAX_STOP_SHARE = 0.8;
   /** Row pull-back: the two rows (the one just seen and the next) plus this margin fit the screen. */
   var ROW_VIEW_MARGIN = 0.08;
   /** A row pull-back that would barely step back (its zoom above this share of the stops' zoom) is skipped. */
@@ -331,8 +339,8 @@
   }
 
   /**
-   * The opening shot: the whole wall when its paintings stay legible there, else the top of the wall (its
-   * whole width, as close as OPENING_MIN_PAINTING_PX needs). Never closer than the wall's whole width, so a
+   * The opening shot: the whole wall when its paintings stay legible there and fill OPENING_MIN_WIDTH_SHARE of the
+   * screen's width, else the top of the wall (its whole width, as close as those two need). Never closer than the wall's whole width, so a
    * small cluster still opens on the wall, not on the cluster. `kind` is "whole" or "top".
    */
   function openingCamera(pieces, all, wallWidth, screen) {
@@ -342,8 +350,19 @@
     var sizes = pieces.map(function (p) { return Math.max(p.w, p.h); }).sort(function (a, b) { return a - b; });
     var typical = sizes[Math.floor(sizes.length / 2)];
     whole.kind = "whole";
-    if (typical * whole.zoom >= OPENING_MIN_PAINTING_PX) return whole;
-    var zoom = clamp(OPENING_MIN_PAINTING_PX / typical, whole.zoom, widthFit);
+    var columnW = Math.max(1, all.maxX - all.minX);
+    // The width rule is for walls whose whole view is fitted by their height (tall walls); short clusters keep theirs
+    var tall = whole.zoom < widthFit - 1e-9;
+    var legible = typical * whole.zoom >= OPENING_MIN_PAINTING_PX;
+    var wideEnough = !tall || columnW * whole.zoom >= OPENING_MIN_WIDTH_SHARE * screen.width;
+    if (legible && wideEnough) return whole;
+    var widthZoom = 0;
+    if (tall) {
+      var closestStop = Math.min.apply(null, pieces.map(function (p) { return stopCamera(p, screen).zoom; }));
+      widthZoom = Math.min((OPENING_MIN_WIDTH_SHARE * screen.width) / columnW, OPENING_MAX_STOP_SHARE * closestStop);
+    }
+    var needed = Math.max(OPENING_MIN_PAINTING_PX / typical, widthZoom);
+    var zoom = clamp(needed, whole.zoom, widthFit);
     var visibleH = screen.height / zoom;
     return {
       cx: (all.minX + all.maxX) / 2,
@@ -1271,6 +1290,40 @@
     return { pieceIndexes: picked, estimatedBytes: spent, wanted: order.length };
   }
 
+  // ─── Watchdog and memory estimates (diagnostics, 2.11.0) ───
+
+  /**
+   * The wall tour's watchdog (receiver.js, every 10 s; the slideshow's is playlist.js detectEngineStall). Compares two
+   * readings of the stop clock, `previous` and `s`: { started, isPaused, frozen (wallview: paused, not waiting at an
+   * arrival), visibility, stopKey (changes with every stop start), timeMs, durationMs }. Returns
+   * "wall-stop-overrun" (the stop's clock ended and the tour did not move on, twice in a row), "wall-clock-frozen"
+   * (same stop, clock unchanged while it should run) or null. Hidden pages are never stalls (browsers freeze them).
+   * Both readings must describe running, visible playback: right after a resume the clock may not have moved yet.
+   */
+  function runningReading(r) {
+    return r.started && !r.isPaused && !r.frozen && r.visibility === "visible";
+  }
+
+  function detectWallStall(previous, s) {
+    if (!previous || !runningReading(previous) || !runningReading(s)) return null;
+    if (previous.stopKey !== s.stopKey || s.timeMs == null || previous.timeMs == null || s.durationMs == null) return null;
+    var end = s.durationMs - 1;
+    if (s.timeMs >= end && previous.timeMs >= end) return "wall-stop-overrun";
+    if (s.timeMs < end && Math.abs(s.timeMs - previous.timeMs) < 1) return "wall-clock-frozen";
+    return null;
+  }
+
+  /**
+   * Decoded size (RGBA bytes) of a painting's own layer rastered at camera `zoom` (CSS px per wall point) on a screen
+   * of `dpr` device px per CSS px: frame included. Nominal: browsers tile large layers and raster only what is near
+   * the screen, so this is the ceiling, not the measured use. Doubles per step of sharpness (a 4K TV at dpr 2 = 4x).
+   */
+  function layerRasterBytes(piece, zoom, dpr) {
+    var w = piece.w * zoom * dpr;
+    var h = piece.h * zoom * dpr;
+    return Math.round(w * h * 4);
+  }
+
   var api = {
     STOP_SHARE_MIN: STOP_SHARE_MIN,
     STOP_SHARE_MAX: STOP_SHARE_MAX,
@@ -1305,6 +1358,8 @@
     CAPTION_FADE_MS: CAPTION_FADE_MS,
     WALL_IMAGE_BUDGET_BYTES: WALL_IMAGE_BUDGET_BYTES,
     OPENING_MIN_PAINTING_PX: OPENING_MIN_PAINTING_PX,
+    OPENING_MIN_WIDTH_SHARE: OPENING_MIN_WIDTH_SHARE,
+    OPENING_MAX_STOP_SHARE: OPENING_MAX_STOP_SHARE,
     LONG_GLIDE_MAX_MS: LONG_GLIDE_MAX_MS,
     openingCamera: openingCamera,
     lastRowsCamera: lastRowsCamera,
@@ -1351,6 +1406,8 @@
     spotlightKeyframes: spotlightKeyframes,
     wallImageBytes: wallImageBytes,
     wallImagePlan: wallImagePlan,
+    detectWallStall: detectWallStall,
+    layerRasterBytes: layerRasterBytes,
   };
 
   if (typeof module !== "undefined" && module.exports) {

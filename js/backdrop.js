@@ -102,15 +102,24 @@
    * Everything the TV needs to paint the wall for one artwork. The mood setting is still accepted
    * (protocol 2) but the wall is always dark now, so it no longer changes anything.
    */
-  function backdropFor(mainColor, texture) {
+  /**
+   * Behind a slideshow painting: "wall" (default), the painting's muted dark tint (texture if chosen, soft vignette);
+   * "black" or "white", a pure field with no texture and no vignette (tester request, 2026-11-08: "a pure black or white
+   * background"). `plain` tells the page to drop the vignette.
+   */
+  function backdropFor(mainColor, texture, color) {
+    if (color === "black" || color === "white") {
+      return { texture: null, mood: color === "white" ? "light" : "dark", tint: color === "white" ? "#ffffff" : "#000000", plain: true };
+    }
     var mood = "dark";
     // A known texture slug when chosen; anything else (incl. "none" and unknown slugs) is the plain tint.
     var slug = TEXTURES.indexOf(texture) >= 0 ? texture : null;
-    return { texture: slug, mood: mood, tint: backdropTint(mainColor) };
+    return { texture: slug, mood: mood, tint: backdropTint(mainColor), plain: false };
   }
 
   var api = {
     TEXTURES: TEXTURES,
+    BACKDROP_COLORS: ["wall", "black", "white"],
     DEFAULT_TEXTURE: DEFAULT_TEXTURE,
     luminance: luminance,
     parseHex: parseHex,

@@ -52,6 +52,11 @@ html, body {
   background-blend-mode: multiply;
 }
 
+/* Pure black or white (2.12.0, backdrop.js "plain"): no vignette, so white stays white to the edges. */
+.layer-backdrop.plain::after {
+  display: none;
+}
+
 .layer-backdrop::after {
   content: "";
   position: absolute;

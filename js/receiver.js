@@ -35,11 +35,20 @@
  * 2.10.3: Disconnect on a phone no longer closes the page (Google's framework stops a receiver when its last
  * sender leaves on purpose; setLastSenderDisconnectedHandler keeps it playing, idle.js still lets the TV sleep),
  * and STATUS.connectedSenders counts phones, not connections (an Android phone opens two, one of them silent).
+ *
+ * 2.11.0: debuggable on someone's TV (tasks/2026-11-08-tv-telemetry/PLAN.md). A trail of the page's last steps,
+ * the TV model (the phone sends it with GET_STATUS), device class, screen, memory and wall geometry in STATUS.debug
+ * and in every Sentry report; STATUS on a 20 s heartbeat while something plays, so the phone holds the TV's latest
+ * state when the page dies; the wall tour has its own watchdog and reports its image and close-up failures; a run
+ * record (lastrun.js) reports "previous show ended without a clean stop" on the next launch.
  */
 (function () {
   "use strict";
 
-  var RECEIVER_VERSION = "2.10.3";
+  var RECEIVER_VERSION = "2.12.0";
+  // telemetry.js starts itself with this version if this file throws before it reaches Telemetry.init.
+  window.KULTURA_RECEIVER_VERSION = RECEIVER_VERSION;
+  var PAGE_STARTED_AT = Date.now();
   var NAMESPACE = "urn:x-cast:art.kultura.cast";
   var PRELOAD_AHEAD = 2;
   /**
@@ -72,11 +81,20 @@
   /** When the page stops by itself (idle, paused, unattended): idle.js. */
   var Idle = window.KulturaIdle;
   var WallView = window.KulturaWallView;
+  var WallTour = window.KulturaWallTour;
   /**
    * Wall mode: the tour starts once all the pieces a LOAD_WALL announced have arrived, or after this long with
    * the ones that came (a lost APPEND_WALL_PIECES never leaves the TV waiting).
    */
   var WALL_ASSEMBLY_WAIT_MS = 10000;
+  /**
+   * While something plays, STATUS goes to the phones this often even when nothing changed (2.11.0), and the run
+   * record is saved: a phone then holds the TV's state of at most this long ago if the page dies, and can tell a
+   * TV that stopped answering (utils/castTelemetry.ts castStatusSilent).
+   */
+  var HEARTBEAT_MS = 20000;
+  /** The run record (lastrun.js): written at most at stop / slide changes and on the heartbeat. */
+  var LastRun = window.KulturaLastRun;
 
   // ─── DOM refs ───
   var layers = { a: document.getElementById("layer-a"), b: document.getElementById("layer-b") };
@@ -99,6 +117,8 @@
   var secondsPerArtwork = Protocol.DEFAULT_SECONDS;
   var backdropTexture = Backdrop.DEFAULT_TEXTURE;
   var backdropMood = "auto";
+  /** 2.12.0: "wall" (the painting's dark tint), "black" or "white" behind slideshow paintings (backdrop.js). */
+  var backdropColor = "wall";
   /** Gallery choreography (motion.js): "gentle" (default, owner decision 2026-10-03) or "still". */
   var motionMode = Protocol.DEFAULT_MOTION;
   /**
@@ -166,6 +186,16 @@
   /** Test-only freeze: the last SEEK with pause: true (null when none is in force), and its release timer. */
   var debugFrozenSince = null;
   var debugFreezeTimer = null;
+  /** The wall watchdog's last reading; null after anything that legitimately holds the clock (pause, hidden page). */
+  var previousWallProgress = null;
+  /** The TV's model as the phone's Cast SDK names it (GET_STATUS tvModel, 2.11.0); null until a phone says. */
+  var tvModel = null;
+  /** The Cast framework says the TV is in standby (STANDBY_CHANGED): this page is not on screen. */
+  var castStandby = false;
+  /** Highest JavaScript heap seen (performance.memory, Chromium only), in MB. */
+  var heapPeakMB = null;
+  /** This page's run record; the previous page's is in lastRun.previous (reported once telemetry has started). */
+  var lastRun = LastRun.createRecorder({ storage: LastRun.browserStorage(), version: RECEIVER_VERSION });
 
   function setPhase(phase) {
     slidePhase = phase;
@@ -209,8 +239,11 @@
   }
 
   document.addEventListener("visibilitychange", function () {
+    Telemetry.note("visibility", { state: document.visibilityState });
+    previousWallProgress = null;
     requestWakeLock();
     sendStatus();
+    saveRunRecord(true);
   });
 
   // Frame times (ms between frames) over the last few seconds, to spot stutter on slow TV graphics
@@ -282,7 +315,7 @@
     return {
       image: {
         tier: imageTier(s.artwork, s.url),
-        file: String(s.url).split("/").pop().slice(0, 120),
+        file: String(Telemetry.withoutQuery(s.url)).split("/").pop().slice(0, 120),
         naturalWidth: s.natural.width,
         naturalHeight: s.natural.height,
         fallbackUsed: s.fallbackUsed,
@@ -301,6 +334,128 @@
         focusScreenPx: focusOnScreen(s, pose),
       },
     };
+  }
+
+  /**
+   * What kind of device this is, measured once: memory class, cores, JavaScript heap limit, graphics chip and its
+   * largest texture (WebGL, read from a 1 x 1 canvas whose context is released at once), and the model where the
+   * browser tells it (userAgentData, Android-based TVs; filled in when it answers). Every field may be null.
+   */
+  var deviceInfoCache = null;
+  function deviceInfo() {
+    if (deviceInfoCache) return deviceInfoCache;
+    var info = {
+      memoryGB: navigator.deviceMemory != null ? navigator.deviceMemory : null,
+      cores: navigator.hardwareConcurrency != null ? navigator.hardwareConcurrency : null,
+      heapLimitMB: window.performance && performance.memory ? Math.round(performance.memory.jsHeapSizeLimit / 1048576) : null,
+      gpu: null,
+      maxTextureSize: null,
+      browserModel: null,
+    };
+    try {
+      // jsdom (Jest) has no WebGL and logs an error for every attempt.
+      if (/jsdom/i.test(navigator.userAgent)) throw new Error("no WebGL in jsdom");
+      var canvas = document.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      var gl = canvas.getContext && (canvas.getContext("webgl") || canvas.getContext("experimental-webgl"));
+      if (gl) {
+        var ext = gl.getExtension("WEBGL_debug_renderer_info");
+        info.gpu = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || "").slice(0, 120) || null;
+        info.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || null;
+        var lose = gl.getExtension("WEBGL_lose_context");
+        if (lose) lose.loseContext();
+      }
+    } catch (e) {
+      info.gpu = "unavailable";
+    }
+    try {
+      if (navigator.userAgentData && typeof navigator.userAgentData.getHighEntropyValues === "function") {
+        navigator.userAgentData.getHighEntropyValues(["model", "platformVersion"]).then(function (v) {
+          info.browserModel = v && v.model ? String(v.model).slice(0, 60) : null;
+        }, function () {});
+      }
+    } catch (e) {
+      // Not offered: the phone's tvModel is the main source anyway.
+    }
+    deviceInfoCache = info;
+    return info;
+  }
+
+  /** JavaScript heap now and its peak, in MB (Chromium's performance.memory; decoded images are NOT in it). */
+  function heapMemory() {
+    var m = window.performance && performance.memory;
+    if (!m) return null;
+    var used = Math.round(m.usedJSHeapSize / 1048576);
+    if (heapPeakMB == null || used > heapPeakMB) heapPeakMB = used;
+    return { usedMB: used, peakMB: heapPeakMB, limitMB: Math.round(m.jsHeapSizeLimit / 1048576) };
+  }
+
+  /** Searchable Sentry tags for a report, from its diagnostics snapshot (telemetry.js getTags). */
+  function telemetryTags(d) {
+    if (!d) return {};
+    return {
+      mode: d.mode,
+      phase: d.phase,
+      tvModel: d.tvModel,
+      screen: d.viewport,
+      wallSegment: d.wall && d.wall.segment,
+      gpu: d.device && d.device.gpu,
+    };
+  }
+
+  /** The small state saved in the run record (lastrun.js keeps it under 4 KB). */
+  function runRecordSnapshot() {
+    var at = position();
+    return {
+      version: RECEIVER_VERSION,
+      mode: mode,
+      phase: slidePhase,
+      uptimeMs: Date.now() - PAGE_STARTED_AT,
+      tvModel: tvModel,
+      viewport: window.innerWidth + "x" + window.innerHeight + "@" + window.devicePixelRatio,
+      secondsPerArtwork: secondsPerArtwork,
+      isPaused: isPaused,
+      index: at.index,
+      count: at.count,
+      artworkId: mode === "slideshow" && currentSlide ? currentSlide.artwork.id : null,
+      wall: mode === "wall" && wallView ? wallView.summary() : null,
+      heap: heapMemory(),
+      frameMs: frameTimeStats(),
+      lastError: lastError,
+      trail: Telemetry.trail(15),
+    };
+  }
+
+  /** Save the run record (throttled in lastrun.js; `force` for changes that must not wait). */
+  function saveRunRecord(force) {
+    try {
+      lastRun.checkpoint({
+        playing: hasContent() && !autoStoppedReason,
+        visible: document.visibilityState !== "hidden",
+        standby: castStandby,
+        snap: runRecordSnapshot(),
+      }, force);
+    } catch (e) {
+      // The record is a debugging aid: never let it stop the show.
+    }
+  }
+
+  /** The previous page's run record, reported once if it ended while playing without a clean stop (lastrun.js). */
+  function reportPreviousRun() {
+    var previous = lastRun.previous;
+    var verdict = LastRun.classify(previous);
+    Telemetry.note("launch", { launch: lastRun.state().launch, previous: previous ? (previous.clean ? "clean" : previous.playing ? "unclean" : "idle") : "none" });
+    if (!verdict) return;
+    Telemetry.reportMessage(verdict.message, verdict.level, {
+      category: "previous-run",
+      kind: verdict.kind,
+      previousVersion: previous.version || null,
+      previousLaunch: previous.launch || null,
+      ranForMs: previous.savedAt - previous.startedAt,
+      endedAgoMs: Date.now() - previous.savedAt,
+      previousRun: previous.snap,
+    }, "previous-run");
   }
 
   /** Engine state sent with STATUS so a TV can be debugged from a phone or Mac. */
@@ -334,7 +489,22 @@
       lastKey: typeof lastKey === "undefined" ? null : lastKey,
       viewport: window.innerWidth + "x" + window.innerHeight + "@" + window.devicePixelRatio,
       screen: window.screen.width + "x" + window.screen.height,
-      userAgent: navigator.userAgent.slice(0, 160),
+      // Cast user agents end with the CrKey version and device type: keep the end too.
+      userAgent: navigator.userAgent.slice(0, 300),
+      // 2.11.0 (tasks/2026-11-08-tv-telemetry/): what plays, on what, for how long, and what the page did last.
+      tvModel: tvModel,
+      device: deviceInfo(),
+      heap: heapMemory(),
+      uptimeMs: Date.now() - PAGE_STARTED_AT,
+      secondsPerArtwork: secondsPerArtwork,
+      isPaused: isPaused,
+      autoStoppedReason: autoStoppedReason,
+      connectedSenders: connectedSenderCount(),
+      standby: castStandby,
+      heartbeatMs: HEARTBEAT_MS,
+      telemetry: Telemetry.state(),
+      lastRun: lastRun.state(),
+      trail: Telemetry.trail(),
     };
   }
 
@@ -410,7 +580,7 @@
       sourceName: at.sourceName,
       // Echo of the phone's LOAD_MANIFEST id (null for a list sent without one, e.g. an older phone).
       manifestId: mode === "slideshow" ? playlist.manifestId : null,
-      backdrop: { texture: backdropTexture, mood: backdropMood },
+      backdrop: { texture: backdropTexture, mood: backdropMood, color: backdropColor },
       motion: motionMode,
       // 2.8.0: how many phones are connected, so a phone offers "Disconnect" (TV keeps playing for the
       // others) instead of "Stop casting" when it is not alone (Google Cast checklist: sender stops cast).
@@ -603,6 +773,7 @@
   function artworkFailed(artwork, reason) {
     slideToken++;
     console.warn("[KULTURA] skipping artwork " + artwork.id + ": " + reason);
+    Telemetry.note("slide-failed", { id: artwork.id, reason: reason });
     consecutiveLoadFailures++;
     lastError = "image " + artwork.id + ": " + reason;
     Telemetry.reportImageFailure(artwork.id, reason);
@@ -689,6 +860,8 @@
     img.style.width = Math.round(plan.box.width) + "px";
     img.style.height = Math.round(plan.box.height) + "px";
     currentSlide = { artwork: artwork, img: img, url: loaded.url, fallbackUsed: loaded.fallbackUsed, natural: natural, dpr: dpr, plan: plan };
+    Telemetry.note("slide", { i: currentIndex, id: artwork.id, tier: imageTier(artwork, loaded.url), w: natural.width, h: natural.height });
+    saveRunRecord(false);
     setPhase("playing");
     isPreparing = false;
     nothingToShowSince = null;
@@ -822,16 +995,19 @@
 
   /** Tinted backdrop (plain by default, texture if chosen) of one layer, from its painting (backdrop.js). */
   function applyBackdrop(layer, artwork) {
-    var b = Backdrop.backdropFor(artwork.mainColor, backdropTexture);
+    var b = Backdrop.backdropFor(artwork.mainColor, backdropTexture, backdropColor);
     var el = layer.querySelector(".layer-backdrop");
     el.style.backgroundColor = b.tint;
     el.style.backgroundImage = b.texture ? "url(textures/" + b.texture + ".webp)" : "none";
+    el.classList.toggle("plain", b.plain);
   }
 
   // ─── Commands ───
 
   function setPaused(paused) {
     resetAnimationWatchdog();
+    // A pause and resume between two wall watchdog readings must not look like a frozen clock.
+    previousWallProgress = null;
     if (paused && !isPaused) {
       pausedSince = Date.now();
       wallStillSince = pausedSince;
@@ -998,6 +1174,7 @@
     var command = Protocol.parseMessage(data);
     if (!command) return;
     lastActivity = Date.now();
+    noteCommand(command);
 
     switch (command.type) {
       case "LOAD_WALL":
@@ -1040,6 +1217,7 @@
         if (command.backdrop) {
           if (command.backdrop.texture) backdropTexture = command.backdrop.texture;
           if (command.backdrop.mood) backdropMood = command.backdrop.mood;
+          if (command.backdrop.color) backdropColor = command.backdrop.color;
           if (currentSlide) applyBackdrop(layers[activeLayerId], currentSlide.artwork);
         }
         // Applies from the next artwork: the one on screen finishes its own choreography.
@@ -1068,6 +1246,10 @@
         setPaused(false);
         break;
       case "GET_STATUS":
+        if (command.tvModel && command.tvModel !== tvModel) {
+          tvModel = command.tvModel;
+          Telemetry.note("tv-model", { model: tvModel });
+        }
         sendStatus();
         break;
       case "DEBUG_MODE":
@@ -1113,6 +1295,22 @@
     }
   }
 
+  /** One trail line per command: its type and sizes, never titles or source names. GET_STATUS is too frequent. */
+  function noteCommand(command) {
+    if (command.type === "GET_STATUS") return;
+    var data = {};
+    if (command.type === "LOAD_WALL") {
+      data = { pieces: command.pieces.length, expected: command.pieceCount, surfaceW: command.surface.w, surfaceH: command.surface.h, skin: command.skin };
+    } else if (command.type === "APPEND_WALL_PIECES" || command.type === "APPEND_ARTWORKS") {
+      data = { added: (command.pieces || command.artworks).length };
+    } else if (command.type === "LOAD_MANIFEST") {
+      data = { artworks: command.artworks.length, seconds: command.secondsPerArtwork };
+    } else if (command.type === "SET_SETTINGS") {
+      data = { seconds: command.secondsPerArtwork || null, motion: command.motion || null };
+    }
+    Telemetry.note("cmd " + command.type, data);
+  }
+
   // ─── Wall mode ───
 
   /**
@@ -1152,6 +1350,24 @@
     mode = "slideshow";
   }
 
+  /**
+   * A step of the wall tour (wallview.js onEvent): always a trail line; failures also a report, once per painting
+   * (or per wall) so a broken wall is a handful of events, not one per loop.
+   */
+  function onWallEvent(kind, data) {
+    Telemetry.note("wall:" + kind, data);
+    var wallKey = wallState ? wallState.wallId : "none";
+    if (kind === "image-failed") {
+      Telemetry.reportMessage("Cast receiver: wall image failed to load", "warning", { category: "wall", pieceId: data.pieceId, file: data.file }, "wall-image:" + data.pieceId);
+    } else if (kind === "detail" && data.state === "failed") {
+      Telemetry.reportMessage("Cast receiver: close-up image failed to load", "warning", { category: "wall", pieceId: data.pieceId, tried: data.tried }, "wall-detail:" + data.pieceId);
+    } else if (kind === "ready" && data.timedOut) {
+      Telemetry.reportMessage("Cast receiver: wall started before its images arrived", "warning", { category: "wall", loaded: data.loaded, wanted: data.wanted, waitedMs: data.waitedMs }, "wall-ready:" + wallKey);
+    } else if (kind === "shadows-live") {
+      Telemetry.reportMessage("Cast receiver: no 2D canvas, wall shadows drawn live", "warning", { category: "wall" }, "wall-shadows-live");
+    }
+  }
+
   function ensureWallView() {
     if (wallView) return wallView;
     wallView = WallView.create({
@@ -1161,7 +1377,9 @@
       onStop: function () {
         renderPausedIndicator();
         sendStatus();
+        saveRunRecord(false);
       },
+      onEvent: onWallEvent,
       onStarted: function () {
         wallState.started = true;
         isPreparing = false;
@@ -1203,6 +1421,10 @@
     renderPausedIndicator();
     isPreparing = true;
     showIdle("Preparing your wall", command.sourceName, true);
+    // Until the tour starts (onStarted): a page that dies while a large wall loads leaves a record, and the phone
+    // sees it mid-show (utils/castTelemetry.ts).
+    setPhase("loading");
+    saveRunRecord(true);
     if (wallState.pieces.length >= command.pieceCount) buildWall();
     else wallAssemblyTimer = setTimeout(buildWall, WALL_ASSEMBLY_WAIT_MS);
     sendStatus();
@@ -1235,6 +1457,14 @@
     wallAssemblyTimer = null;
     if (mode !== "wall" || !wallState || wallState.built) return;
     wallState.built = true;
+    if (wallState.pieces.length < wallState.command.pieceCount) {
+      // Some APPEND_WALL_PIECES never came: the tour plays what arrived.
+      Telemetry.reportMessage("Cast receiver: wall arrived incomplete", "warning", {
+        category: "wall",
+        received: wallState.pieces.length,
+        expected: wallState.command.pieceCount,
+      }, "wall-incomplete:" + wallState.wallId);
+    }
     var wall = {};
     for (var key in wallState.command) wall[key] = wallState.command[key];
     wall.pieces = wallState.pieces;
@@ -1284,6 +1514,8 @@
     if (!reason) return;
     autoStoppedReason = reason;
     console.log("[KULTURA] stopping by itself (" + reason + ") so the TV can sleep");
+    Telemetry.note("auto-stop", { reason: reason });
+    lastRun.markClean("auto-stop: " + reason);
     if (wakeLock) wakeLock.release();
     // Ends the receiver for every phone; each phone's Cast session ends and its controls go away.
     if (castContext) castContext.stop();
@@ -1299,7 +1531,40 @@
     previousAnimationTimeMs = null;
   }
   document.addEventListener("visibilitychange", resetAnimationWatchdog);
+  /**
+   * The wall tour's watchdog (walltour.js detectWallStall): a stop clock that does not move, or a stop that ended
+   * without the tour moving on, is reported and the tour skips to the next painting.
+   */
+  function checkWallTour() {
+    if (mode !== "wall" || !wallView || !wallState || !wallState.started) {
+      previousWallProgress = null;
+      return;
+    }
+    var p = wallView.progress();
+    var sample = {
+      started: p.started,
+      isPaused: isPaused,
+      frozen: p.frozen,
+      visibility: document.visibilityState,
+      stopKey: p.stopKey,
+      timeMs: p.timeMs,
+      durationMs: p.durationMs,
+    };
+    var stall = WallTour.detectWallStall(previousWallProgress, sample);
+    previousWallProgress = sample;
+    if (!stall) return;
+    console.warn("[KULTURA] wall tour stalled (" + stall + "): moving on");
+    lastError = "stall: " + stall;
+    Telemetry.note("wall:stall", { reason: stall, timeMs: p.timeMs });
+    var at = wallView.position();
+    Telemetry.reportStall(stall, { pieceId: at ? at.pieceId : null, stopIndex: at ? at.index : null, timeMs: p.timeMs, durationMs: p.durationMs });
+    previousWallProgress = null;
+    wallView.next();
+    sendStatus();
+  }
+
   setInterval(function () {
+    checkWallTour();
     if (artworks.length === 0) return;
     var anim = slideAnimations && slideAnimations.clock;
     var animationTimeMs = anim && anim.currentTime != null ? Math.round(anim.currentTime) : null;
@@ -1329,6 +1594,7 @@
     if (!stall) return;
     var stalledArtwork = artworks[currentIndex] || null;
     console.warn("[KULTURA] engine stalled (" + stall + "): skipping ahead");
+    Telemetry.note("stall", { reason: stall });
     Telemetry.reportStall(stall, { artworkId: stalledArtwork ? stalledArtwork.id : null });
     resetAnimationWatchdog();
     if (stall === "loading-timeout" && stalledArtwork) {
@@ -1352,14 +1618,36 @@
       if (event.senderId != null) talkingSenderIds[String(event.senderId)] = true;
       handleMessage(event.data, event.senderId);
     });
-    castContext.addEventListener(cast.framework.system.EventType.SENDER_CONNECTED, function () {
+    var EventType = cast.framework.system.EventType;
+    castContext.addEventListener(EventType.SENDER_CONNECTED, function () {
+      Telemetry.note("sender-connected", { senders: connectedSenderCount() });
       sendStatus();
     });
+    // The framework is ending the page (Stop casting, another app, the TV's own stop): a clean end.
+    if (EventType.SHUTDOWN) {
+      castContext.addEventListener(EventType.SHUTDOWN, function () {
+        Telemetry.note("cast:shutdown");
+        lastRun.markClean("cast shutdown");
+      });
+    }
+    if (EventType.STANDBY_CHANGED) {
+      castContext.addEventListener(EventType.STANDBY_CHANGED, function (event) {
+        castStandby = !!(event && event.isStandby);
+        Telemetry.note("cast:standby", { standby: castStandby });
+        saveRunRecord(true);
+      });
+    }
+    if (EventType.VISIBILITY_CHANGED) {
+      castContext.addEventListener(EventType.VISIBILITY_CHANGED, function (event) {
+        Telemetry.note("cast:visibility", { visible: event ? event.isVisible : null });
+      });
+    }
     // The phones still connected learn the new count (connectedSenders). Sent again a moment later in
     // case the framework still lists the leaving phone while this event runs.
     if (cast.framework.system.EventType.SENDER_DISCONNECTED) {
       castContext.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, function (event) {
         if (event && event.senderId != null) delete talkingSenderIds[String(event.senderId)];
+        Telemetry.note("sender-left", { reason: event && event.reason ? String(event.reason) : null, senders: connectedSenderCount() });
         sendStatus();
         setTimeout(sendStatus, 1000);
       });
@@ -1421,7 +1709,36 @@
     },
   };
 
-  initCast();
+  // A page the browser takes down on purpose (navigation, a cooperative close) ended cleanly.
+  window.addEventListener("pagehide", function () {
+    lastRun.markClean("pagehide");
+  });
+  window.addEventListener("pageshow", function (event) {
+    if (!event.persisted) return;
+    Telemetry.note("pageshow");
+    lastRun.rearm();
+    saveRunRecord(true);
+  });
+
+  // ─── Heartbeat: STATUS and the run record while something plays (HEARTBEAT_MS) ───
+  setInterval(function () {
+    if (!hasContent() || autoStoppedReason) return;
+    sendStatus();
+    saveRunRecord(false);
+  }, HEARTBEAT_MS);
+
+  Telemetry.note("start", { version: RECEIVER_VERSION });
+  var castStartError = null;
+  try {
+    initCast();
+  } catch (err) {
+    // Without the framework nothing reaches the TV; at least Sentry hears why (reported below, with diagnostics).
+    console.error("[KULTURA] Cast receiver failed to start", err);
+    lastError = "cast start: " + String(err && err.message || err).slice(0, 160);
+    castStartError = err;
+  }
   // After the Cast receiver has started: error reporting must never delay casting (telemetry.js).
-  Telemetry.init({ version: RECEIVER_VERSION, getDiagnostics: diagnostics });
+  Telemetry.init({ version: RECEIVER_VERSION, getDiagnostics: diagnostics, getTags: telemetryTags });
+  if (castStartError) Telemetry.reportError(castStartError, { category: "startup", step: "initCast" });
+  reportPreviousRun();
 })();

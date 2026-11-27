@@ -12,6 +12,11 @@
  *
  * Memory: wall images only for paintings near the camera (walltour.wallImagePlan); detail images (up to 3200 px,
  * ~31 MB decoded) for the stop on screen and the next one only, each decoded (capped wait) before it shows.
+ *
+ * Diagnostics (2.11.0, tasks/2026-11-08-tv-telemetry/): every step that matters goes to options.onEvent (receiver.js
+ * puts it in the trail and reports failures), diagnostics() carries the wall's geometry and a memory estimate with
+ * its peak (decoded images measured from the images themselves, layer rasters nominal), and progress() feeds the
+ * receiver's wall watchdog (walltour.detectWallStall).
  */
 (function (root) {
   "use strict";
@@ -82,6 +87,20 @@
     return String(title || "").replace(/([^.])\.$/, "$1");
   }
 
+  /** The file name of an image address, without its query string (queries are never reported). */
+  function fileName(url) {
+    return url ? String(url).split(/[?#]/)[0].split("/").pop().slice(0, 120) : null;
+  }
+
+  /** Decoded bytes of a loaded image (RGBA), 0 while it is not loaded. */
+  function decodedBytes(img) {
+    return img && img.complete && img.naturalWidth ? img.naturalWidth * img.naturalHeight * 4 : 0;
+  }
+
+  function toMB(bytes) {
+    return Math.round(bytes / 104857.6) / 10;
+  }
+
   function cancelAll(list) {
     list.forEach(function (a) {
       if (a) a.cancel();
@@ -90,7 +109,9 @@
 
   /**
    * Create the wall view. Options: { parent: element the stage goes into, before: element it goes before,
-   * loadImage(img, url) -> Promise (receiver.js: load + capped decode), onStop(), onStarted(), now() }.
+   * loadImage(img, url) -> Promise (receiver.js: load + capped decode), onStop(), onStarted(), now(),
+   * onEvent(kind, data) (optional: "build", "ready", "stop", "segment", "image-failed", "detail", "close-up-dropped",
+   * "shadows-live"; small flat data, no titles) }.
    */
   function create(options) {
     var stage = el("div", "hidden");
@@ -154,6 +175,19 @@
      * from the camera's arrival on (never during a glide), faded by opacity and moved with the close-up.
      */
     var spots = {};
+    /** The covering's laid-out size in CSS px (diagnostics: the largest element of the wall). */
+    var coveringCss = null;
+    /** Highest memory estimate seen on this wall (memoryEstimate), with the stop it was seen at. */
+    var memoryPeak = null;
+
+    function emit(kind, data) {
+      if (typeof options.onEvent !== "function") return;
+      try {
+        options.onEvent(kind, data || {});
+      } catch (e) {
+        // Reporting never stops the tour.
+      }
+    }
 
     // ─── Building the wall ───
 
@@ -170,6 +204,7 @@
       covering.style.top = px((b.minY - overscan) * L);
       covering.style.width = px((b.maxX - b.minX + 2 * overscan) * L);
       covering.style.height = px((b.maxY - b.minY + 2 * overscan) * L);
+      coveringCss = { w: Math.round((b.maxX - b.minX + 2 * overscan) * L), h: Math.round((b.maxY - b.minY + 2 * overscan) * L) };
       var original = renderFlags.coveringTile === "original";
       stage.classList.toggle("rf-covering-original", original);
       var tile = ((original ? COVERING_ORIGINAL_TILE_PT : COVERING_TILE_PT)[wall.skin] || 406) * L;
@@ -235,12 +270,26 @@
           // The face's backing (receiver.css .wp-canvas) is the side edge's colour, on the right and below only.
           canvas.style.boxShadow = "1px 1px 0 1px " + side;
         }
-        pieceEls[p.index] = { node: node, frame: frame, img: img, src: null, lod: null, layer: false, hold: false, rasterZoom: 0 };
+        var entry = { node: node, frame: frame, img: img, src: null, lod: null, layer: false, hold: false, rasterZoom: 0, failed: false };
+        pieceEls[p.index] = entry;
         img.onerror = function () {
           // Main colour stays; the tour goes on.
           img.removeAttribute("src");
+          entry.failed = true;
           lastError = "wall image " + p.id + " failed";
+          emit("image-failed", { pieceId: p.id, file: fileName(entry.src) });
         };
+      });
+      emit("build", {
+        pieces: tour.pieces.length,
+        surfaceW: wall.surface ? wall.surface.w : null,
+        surfaceH: wall.surface ? wall.surface.h : null,
+        boundsW: Math.round(b.maxX - b.minX),
+        boundsH: Math.round(b.maxY - b.minY),
+        layoutScale: L,
+        dpr: tour.dpr,
+        coveringW: coveringCss.w,
+        coveringH: coveringCss.h,
       });
     }
 
@@ -309,6 +358,7 @@
 
     /** No 2D canvas on this device: the whole wall keeps the CSS blurs (the element back to its box). */
     function useLiveShadows(node) {
+      if (!shadowsLive) emit("shadows-live");
       shadowsLive = true;
       stage.classList.add("rf-css-shadows");
       node.removeAttribute("style");
@@ -470,6 +520,7 @@
       pieceEls.forEach(function (entry, i) {
         if (keep[i] && !entry.src) {
           entry.src = tour.pieces[i].wallImageUrl;
+          entry.failed = false;
           entry.img.src = entry.src;
         } else if (!keep[i] && entry.src) {
           entry.src = null;
@@ -496,6 +547,7 @@
       var attempt = function (k) {
         if (k >= urls.length) {
           slot.state = "failed";
+          emit("detail", { pieceId: piece.id, state: "failed", tried: urls.length });
           return;
         }
         options.loadImage(slot.img, urls[k]).then(
@@ -505,6 +557,7 @@
             slot.url = urls[k];
             slot.fallbackUsed = k > 0 && urls[0] === piece.detailUrl;
             slot.natural = { width: slot.img.naturalWidth, height: slot.img.naturalHeight };
+            emit("detail", { pieceId: piece.id, state: slot.fallbackUsed ? "fallback" : "ready", w: slot.natural.width, h: slot.natural.height });
             detailArrived(slot);
           },
           function () {
@@ -514,7 +567,7 @@
         );
       };
       if (urls.length) attempt(0);
-      else slot.state = "failed";
+      else slot.state = "failed"; // no close-up image was sent: nothing to report
       return slot;
     }
 
@@ -829,6 +882,8 @@
       if (frozen()) pauseAll();
       renderSegment = null;
       sync();
+      var memory = memoryEstimate();
+      emit("stop", { i: position, pieceId: piece.id, durationMs: stop.durationMs, closeUp: stop.closeUp.plan, imagesMB: memory.now.imagesMB });
       options.onStop();
     }
 
@@ -895,6 +950,7 @@
         // The detail image is not here in time: no close-up on the soft wall image; the times stay.
         stop = Tour.withoutCloseUp(stop, details[stopIndex] && details[stopIndex].state === "failed" ? "detail-failed" : "detail-late");
         closeUpDropped = true;
+        emit("close-up-dropped", { pieceId: tour.pieces[stop.pieceIndex].id, reason: stop.closeUp.reason });
         rebuildWindows(t);
         seg = Tour.segmentAt(stop, t);
       }
@@ -904,6 +960,7 @@
       }
       if (seg !== renderSegment) {
         renderSegment = seg;
+        emit("segment", { name: seg.name, i: stopIndex });
         clearTimeout(stillWorkTimer);
         // Layers and frame levels change only while the camera rests (or as a stop starts: a NEXT / PREVIOUS jump,
         // the first stop; for the tour moving on, the plan made during the last stop's release still holds).
@@ -960,6 +1017,7 @@
         if (details[k].retiring) releaseDetail(details[k]);
       });
       planRender(t);
+      memoryEstimate();
       if (t < stop.arrivalMs - 1) return;
       var here = details[stopIndex];
       if (here && here.state === "ready" && !detailShown(here) && renderFlags.detailTiming !== "early") attachDetailToStop(here, clockTime());
@@ -1058,17 +1116,24 @@
           img.addEventListener("error", resolve);
         });
       });
-      var begin = function () {
+      var loadStartedAt = Date.now();
+      var begin = function (timedOut) {
         if (started || !tour) return;
         clearTimeout(readyTimer);
+        emit("ready", {
+          waitedMs: Date.now() - loadStartedAt,
+          timedOut: timedOut === true,
+          wanted: imagePlan.pieceIndexes.length,
+          loaded: imagePlan.pieceIndexes.filter(function (i) { return decodedBytes(pieceEls[i].img) > 0; }).length,
+        });
         started = true;
         stage.classList.remove("hidden");
         stage.animate([{ opacity: 0 }, { opacity: 1 }], { duration: STAGE_FADE_MS, easing: "ease-out" });
         startStop(0, "auto");
         options.onStarted();
       };
-      readyTimer = setTimeout(begin, WALL_READY_WAIT_MS);
-      Promise.all(pending).then(begin);
+      readyTimer = setTimeout(function () { begin(true); }, WALL_READY_WAIT_MS);
+      Promise.all(pending).then(function () { begin(false); });
     }
 
     function destroyContent() {
@@ -1094,6 +1159,8 @@
       lodPreload = [];
       renderSegment = null;
       renderPlan = { layers: 0, lods: {}, plannedAtMs: null, views: 0 };
+      coveringCss = null;
+      memoryPeak = null;
       stage.classList.add("hidden");
       tour = null;
       stop = null;
@@ -1133,6 +1200,86 @@
       sync();
     }
 
+    /**
+     * What this wall holds now, in MB, and its peak so far: decoded wall, glide and detail images (measured from the
+     * loaded images, each address once), and the nominal raster of the paintings with their own layer
+     * (walltour.layerRasterBytes, at the closest camera each layer was seen at). Plus counts of the small images
+     * (shadows, spotlight masks, frame textures). Estimates: GPU textures and the browser's caches are not visible.
+     */
+    function memoryEstimate() {
+      var seen = {};
+      var once = function (img) {
+        var key = img && (img.currentSrc || img.src);
+        if (!key || seen[key]) return 0;
+        seen[key] = true;
+        return decodedBytes(img);
+      };
+      var wallBytes = 0;
+      var glideBytes = 0;
+      var detailBytes = 0;
+      var layerBytes = 0;
+      var layerCount = 0;
+      var zoomNow = stop ? Tour.cameraAt(stop, tour, clockTime()).zoom : tour.opening.zoom;
+      pieceEls.forEach(function (entry, i) {
+        if (entry.src) wallBytes += once(entry.img);
+        if (entry.sharp) glideBytes += once(entry.sharp.img);
+        if (entry.layer) {
+          layerCount++;
+          layerBytes += Tour.layerRasterBytes(tour.pieces[i], entry.rasterZoom || zoomNow, tour.dpr);
+        }
+      });
+      Object.keys(details).forEach(function (k) {
+        detailBytes += once(details[k].img);
+      });
+      var now = {
+        wallImagesMB: toMB(wallBytes),
+        glideImagesMB: toMB(glideBytes),
+        detailImagesMB: toMB(detailBytes),
+        imagesMB: toMB(wallBytes + glideBytes + detailBytes),
+        layerRasterMB: toMB(layerBytes),
+        layers: layerCount,
+        detailImages: Object.keys(details).length,
+        shadowImages: Object.keys(shadowImages).length,
+        spotMasks: Object.keys(spots).length,
+        frameTextures: lodPreload.length,
+      };
+      var total = now.imagesMB + now.layerRasterMB;
+      if (!memoryPeak || total > memoryPeak.totalMB) {
+        memoryPeak = { totalMB: Math.round(total * 10) / 10, imagesMB: now.imagesMB, layerRasterMB: now.layerRasterMB, stopIndex: stopIndex, segment: renderSegment ? renderSegment.name : null };
+      }
+      return { now: now, peak: memoryPeak };
+    }
+
+    /** For the receiver's wall watchdog (walltour.detectWallStall). */
+    function progress() {
+      return {
+        started: started,
+        frozen: frozen(),
+        stopKey: stopToken,
+        timeMs: anims && anims.clock && anims.clock.currentTime != null ? Math.round(anims.clock.currentTime) : null,
+        durationMs: stop ? stop.durationMs : null,
+      };
+    }
+
+    /** A few numbers for the run record (lastrun.js), which must stay small. */
+    function summary() {
+      if (!tour) return null;
+      var memory = memoryEstimate();
+      var seg = stop ? Tour.segmentAt(stop, clockTime()) : null;
+      return {
+        pieces: tour.pieces.length,
+        surface: wall.surface ? Math.round(wall.surface.w) + "x" + Math.round(wall.surface.h) : null,
+        dpr: tour.dpr,
+        started: started,
+        stopIndex: stopIndex,
+        pieceId: stop ? tour.pieces[stop.pieceIndex].id : null,
+        segment: seg ? seg.name : null,
+        imagesMB: memory.now.imagesMB,
+        layerRasterMB: memory.now.layerRasterMB,
+        peakMB: memory.peak.totalMB,
+      };
+    }
+
     function diagnostics() {
       if (!tour) return { started: false };
       var t = clockTime();
@@ -1163,7 +1310,7 @@
         detail: slot
           ? {
             state: slot.state,
-            file: slot.url ? String(slot.url).split("/").pop().slice(0, 120) : null,
+            file: fileName(slot.url),
             naturalWidth: slot.natural ? slot.natural.width : null,
             naturalHeight: slot.natural ? slot.natural.height : null,
             fallbackUsed: slot.fallbackUsed,
@@ -1174,11 +1321,24 @@
           }
           : null,
         detailImagesHeld: Object.keys(details).length,
+        // The wall as built: its size in wall points, the screen, and the covering (the largest element) in CSS px.
+        geometry: {
+          pieces: tour.pieces.length,
+          surface: wall.surface || null,
+          bounds: { w: Math.round(tour.bounds.maxX - tour.bounds.minX), h: Math.round(tour.bounds.maxY - tour.bounds.minY) },
+          screen: tour.screen,
+          dpr: tour.dpr,
+          coveringCssPx: coveringCss,
+        },
+        memory: memoryEstimate(),
         wallImages: {
-          loaded: pieceEls.filter(function (e) { return !!e.src; }).length,
+          // Given out now / actually loaded / failed (a failed one keeps its main colour).
+          requested: pieceEls.filter(function (e) { return !!e.src; }).length,
+          loaded: pieceEls.filter(function (e) { return !!e.src && decodedBytes(e.img) > 0; }).length,
+          failed: pieceEls.filter(function (e) { return e.failed; }).length,
           wanted: imagePlan.wanted,
           total: tour.pieces.length,
-          // Decoded size of the wall images given out now (RGBA, from their file names).
+          // Decoded size of the wall images given out now (RGBA, from their file names; memory.now measures them).
           estimatedMB: Math.round(pieceEls.reduce(function (sum, e, i) {
             return e.src ? sum + Tour.wallImageBytes(tour.pieces[i]) : sum;
           }, 0) / 1048576),
@@ -1220,6 +1380,8 @@
       },
       captionOnRight: function () { return caption.classList.contains("label-right"); },
       diagnostics: diagnostics,
+      progress: progress,
+      summary: summary,
       setRenderFlags: setRenderFlags,
       renderFlags: function () { return renderFlags; },
     };
